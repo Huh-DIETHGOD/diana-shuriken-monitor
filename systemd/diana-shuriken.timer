@@ -1,0 +1,12 @@
+[Unit]
+Description=Check Diana shuriken prices at every odd hour plus 25 minutes (Beijing)
+
+[Timer]
+# The UTC+8 shift preserves odd hours, even if ECS uses another timezone.
+OnCalendar=*-*-* 01,03,05,07,09,11,13,15,17,19,21,23:25:00 UTC
+AccuracySec=1s
+Persistent=true
+Unit=diana-shuriken.service
+
+[Install]
+WantedBy=timers.target

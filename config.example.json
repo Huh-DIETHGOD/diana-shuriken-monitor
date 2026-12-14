@@ -1,0 +1,10 @@
+{
+  "notify": {"kind": "log"},
+  "position_units": 0,
+  "rotation_pct": 25,
+  "batch_size": 250,
+  "tax_pct": 1.25,
+  "min_gap": 8000,
+  "fallback_rebuy": 70000,
+  "sales": {}
+}

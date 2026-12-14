@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+*.log
+*.jsonl
+config.json
+state.json
+.env*
+*.key
+*.pem
+*.tar.gz
+*.zip
