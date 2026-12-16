@@ -77,14 +77,6 @@ def check_config(cfg):
     return cfg
 
 
-def send_test(channel):
-    if channel["kind"] == "log":
-        raise ValueError("目前仅记录日志，请先运行 --setup 设置方糖 SendKey")
-    notify.send(channel, "Diana 飞镖监控测试",
-                "Server酱通知通道测试。北京时间 " + st.fmt(time.time()) + "。本条不含交易信号。")
-    print("Server酱已受理测试消息，请在手机确认收取。")
-
-
 def setup(cfg):
     if os.geteuid() != 0 or not sys.stdin.isatty():
         raise RuntimeError("设置需要在 ECS 交互终端使用 sudo")
@@ -94,16 +86,15 @@ def setup(cfg):
         return
     channel = {"kind": "serverchan", "sendkey": key}
     notify.validate(channel)
-    send_test(channel)
     cfg["notify"] = channel
     atomic(CONFIG, cfg, CONFIG.stat())
-    print("推送设置已保存。")
+    print("推送设置已保存，仅在以后换届且 Diana 当选市长时推送。未发送测试消息。")
 
 
 def get(url, text=False, optional=False):
     # Only public market/clock data. The SendKey is never used for these requests.
     req = urllib.request.Request(url, headers={
-        "User-Agent": "DianaShuriken/1.0 (personal market notifier)",
+        "User-Agent": "DianaShuriken/1.1 (personal market notifier)",
         "Accept": "text/plain" if text else "application/json"})
     for attempt in range(2):
         try:
@@ -168,14 +159,13 @@ def new_state():
     return {"cycles": {}, "sent": {}, "history": []}
 
 
-def analyse(cfg, state, now):
+def analyse_market(cfg, state, now, e):
     # Each two-hour interval stores at most one observation. Prefer the local book.
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        elec, market, check, old = (
-            pool.submit(get, ELECTION), pool.submit(get, BAZAAR),
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        market, check, old = (
+            pool.submit(get, BAZAAR),
             pool.submit(get, SKYBZ, optional=True), pool.submit(get, COFL, optional=True))
-        e, m, bz, history = (x.result() for x in (elec, market, check, old))
-    fresh(e, now, 2*H, "选举")
+        m, bz, history = (x.result() for x in (market, check, old))
     ts = fresh(m, now, 10*60, "Bazaar")
     q = st.quote(m["products"][st.PRODUCT], cfg["batch_size"])
     q.update(time=ts, cross=cross_check(q, bz))
@@ -202,7 +192,7 @@ def analyse(cfg, state, now):
             desc = "Jerry 当届时刻未核实，不作轮换信号"
         elif any(a <= now < b for a,b in windows):
             desc = "Jerry 的 Diana 轮换"
-    state["status"] = (f"第 {y} 届 · {desc} · 本届结束 {st.fmt(st.start(y+1))} 北京时间\n"
+    state["status"] = (f"第 {y} 届 · 市长 {mayor['name']} · {desc} · 本届结束 {st.fmt(st.start(y+1))} 北京时间\n"
                        f"{st.fmt(ts)} 北京时间 · {st.summary(q)}\n{q['cross']}")
     event = st.evaluate(cfg, state, e, q, now, windows)
     if event:
@@ -211,56 +201,93 @@ def analyse(cfg, state, now):
     return None
 
 
+WINDOW = 30 * 60
+
+
+def in_window(now):
+    # 124 hours between elections. No catch-up after the handover window.
+    return 0 <= (now - st.start(0)) % st.TERM < WINDOW
+
+
 def run(cfg, folder, now, preview=False):
+    started = time.monotonic()
     path = folder/"state.json"
     state = load_json(path) if path.exists() else new_state()
-    channel = cfg["notify"]["kind"]
-    if state.get("channel") != channel:
-        # Log-only alerts should not silence the first real phone notification.
-        state["sent"] = {}
-        for cycle in state["cycles"].values():
-            cycle.pop("sell", None)
-        state["channel"] = channel
-    signal = analyse(cfg, state, now)
+    # Extra timer checks are local no-ops except at the actual change of term.
+    if not preview and "observed_year" in state:
+        if not in_window(now) and (now//60)%60 in (17, 20, 35, 40):
+            return
+        if (in_window(now) and state.get("market_year") == state["observed_year"]
+                and 0 <= now-st.start(state["observed_year"]) < WINDOW):
+            return
+    e = get(ELECTION)
+    updated = fresh(e, now, 2*H, "选举")
+    mayor = e["mayor"]
+    y = int(mayor["election"]["year"])
+    start = st.start(y)
+    if not mayor.get("name") or not start <= updated <= now+120 or not start <= now < start+st.TERM:
+        raise ValueError("换届结果尚未更新或 ECS 时间异常，暂不推送")
+    previous = state.get("observed_year")
+    if previous is not None and y < previous:
+        raise ValueError("选举届次倒退，暂不推送")
+    # A fresh install only establishes a baseline. Minister, candidates, perks,
+    # price movements and Jerry rotations can never authorize a notification.
+    push = (cfg["notify"]["kind"] == "serverchan" and previous is not None
+            and previous < y and mayor["name"] == "Diana" and in_window(now))
+    signal = None
+    error = None
+    try:
+        signal = analyse_market(cfg, state, now, e)
+        state["market_year"] = y
+    except (RuntimeError, ValueError, KeyError, TypeError, IndexError, OverflowError,
+            AttributeError, OSError) as exc:
+        # A missing order book must not suppress a confirmed election result.
+        error = exc
+        state["status"] = f"第 {y} 届 · 市长 {mayor['name']} · 飞镖行情暂不可用"
     print(state["status"])
     if preview:
-        print("仅预览，未发送或写入交易状态。")
+        print("仅预览，未发送或写入状态。")
         if signal:
             print(signal[1], signal[2])
-        else:
-            print("当前无新信号。")
+        if error is not None:
+            raise error
         return
+
+    state["observed_year"] = y
+    state["last_check"] = st.fmt(now)
     if signal:
         key, title, body = signal
-        # Do not commit a new signal or dedup marker on API failure.
-        until = folder/"cooldown.json"
-        if channel == "serverchan" and until.exists():
-            pause = load_json(until)["until"]
-            if pause > now:
-                print("Server酱限流，推送暂停至北京时间", st.fmt(pause))
-                return
-        try:
-            notify.send(cfg["notify"], title, body)
-        except notify.RateLimited:
-            atomic(until, {"until": max(now, int(time.time())) + 24*H})
-            raise
-        state["sent"][key] = now
-        state["last_signal"] = f"{st.fmt(now)} {key} · {title} ({channel})"
+        state["sent"][key] = now  # Local analysis only, never a push trigger.
+        state["last_signal"] = f"{st.fmt(now)} {key} · {title}"
+        print("本地分析", title, body)
+    # Persist the term BEFORE contacting ServerChan. Never retry an ambiguous
+    # outbound request after a timeout, interrupted process, or reboot.
+    if push and now + (time.monotonic()-started) < start + WINDOW:
+        title = f"第 {y} 届 · Diana 当选市长"
+        perk = ("神话节特权已开启" if st.active(mayor) == "市长" else "市长未携带神话节特权")
+        body = (f"北京时间 {st.fmt(start)} 换届，{perk}。预计下次换届 {st.fmt(start+st.TERM)}。"
+                f"\n\nExtremely Real Shuriken\n\n{state['status']}")
+        if signal and signal[0] == f"{y}-sell":
+            body = f"北京时间 {st.fmt(start)} 换届，{perk}。\n\n" + signal[2]
+        state["last_push"] = f"{st.fmt(now)} {title} · 已尝试，未确认受理"
         atomic(path, state)
+        notify.send(cfg["notify"], title, body)
+        state["last_push"] = f"{st.fmt(now)} {title} · Server酱已受理"
+        print(state["last_push"])
+    atomic(path, state)
+    if signal:
         with (folder/"alerts.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps(dict(time=now,key=key,title=title,body=body,channel=channel),
-                               ensure_ascii=False)+"\n")
-        print(title, body)
-    else:
-        atomic(path, state)
-        print("当前无新信号。")
+            f.write(json.dumps(dict(time=now, key=key, title=signal[1], body=signal[2],
+                                    channel="log"), ensure_ascii=False)+"\n")
+    if error is not None:
+        raise error
 
 
 def main():
     p = argparse.ArgumentParser(description="Diana 飞镖监控，默认执行一次正式检查")
     mode = p.add_mutually_exclusive_group()
     for name, help_text in (("check","仅预览一次"),("status","最近一次成功检查"),
-                            ("setup","设置并测试 Server酱"),("test-notify","测试现有通知")):
+                            ("setup","保存方糖 SendKey，不发送测试消息")):
         mode.add_argument("--"+name, action="store_true", help=help_text)
     args = p.parse_args()
     os.umask(0o077)
@@ -270,15 +297,15 @@ def main():
             raise ValueError("配置须为 JSON 对象")
         return setup(check_config(dict(raw, notify={"kind": "log"})))
     cfg = check_config(raw)
-    if args.test_notify:
-        return send_test(cfg["notify"])
     if args.status:
         print("当前通知通道",cfg["notify"]["kind"])
         if not (DATA/"state.json").exists():
             print("暂无成功检查记录，请检查 journalctl。")
             return
         state = load_json(DATA/"state.json")
-        print(state["status"], "\n最近提醒",state.get("last_signal","无"))
+        print("最近检查", state.get("last_check", "未知"), "北京时间")
+        print(state["status"], "\n最近本地分析",state.get("last_signal","无"))
+        print("最近换届推送", state.get("last_push", "无"))
         return
     with (DATA/".lock").open("a") as f:
         try:

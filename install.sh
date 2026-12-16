@@ -69,8 +69,8 @@ install -m 0755 -o root -g root /dev/stdin "$cli" <<'CLI'
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
-if [[ $# != 1 ]] || [[ $1 != --setup && $1 != --status && $1 != --check && $1 != --test-notify ]]; then
-    echo '用法  sudo /usr/local/bin/diana-shuriken --setup | --status | --check | --test-notify' >&2
+if [[ $# != 1 ]] || [[ $1 != --setup && $1 != --status && $1 != --check ]]; then
+    echo '用法  sudo /usr/local/bin/diana-shuriken --setup | --status | --check' >&2
     exit 2
 fi
 cd /opt/diana-shuriken
@@ -105,7 +105,7 @@ systemctl enable --now "$name.timer"
 systemctl start --no-block "$name.service"
 systemctl is-enabled --quiet "$name.timer"
 systemctl is-active --quiet "$name.timer"
-echo '已启用定时器，并提交首次检查。北京时间每天 01:25、03:25 至 23:25 自动运行。'
+echo '已启用定时器，并提交首次检查。仅在新一届 Diana 当选市长时推送一次。'
 echo "微信设置  sudo $cli --setup"
 echo "检查首次运行日志  sudo journalctl -u $name.service -n 30 --no-pager"
-echo "测试通知  sudo $cli --test-notify"
+echo "查看状态  sudo $cli --status"

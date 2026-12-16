@@ -1,9 +1,12 @@
 [Unit]
-Description=Check Diana shuriken prices at every odd hour plus 25 minutes (Beijing)
+Description=Record prices and check Diana mayor handovers
 
 [Timer]
 # The UTC+8 shift preserves odd hours, even if ECS uses another timezone.
 OnCalendar=*-*-* 01,03,05,07,09,11,13,15,17,19,21,23:25:00 UTC
+# Possible handovers are at 03:15 UTC + 4h multiples. Confirm after 2, 5,
+# 10 (regular check), 20 and 25 minutes. The monitor gates on the 124h term.
+OnCalendar=*-*-* 03,07,11,15,19,23:17,20,35,40:00 UTC
 AccuracySec=1s
 Persistent=true
 Unit=diana-shuriken.service

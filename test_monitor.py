@@ -43,37 +43,123 @@ class MonitorTests(unittest.TestCase):
         self.send.assert_not_called()
         self.assertFalse(list(self.data.iterdir()))
 
-    def test_persistent_dedup_and_failed_delivery(self):
-        self.send.side_effect = RuntimeError("模拟网络故障")
-        with self.assertRaises(RuntimeError):
+    def switch(self, y, name="Diana", minutes=2, perks=()):
+        self.now = st.start(y) + minutes*60
+        self.election["lastUpdated"] = self.book["lastUpdated"] = self.now * 1000
+        self.election["mayor"] = {"election":{"year": y}, "name": name,
+                                  "perks":[{"name":perk} for perk in perks]}
+
+    def test_install_midterm_and_during_cutover_is_silent(self):
+        self.switch(530)
+        self.check()
+        self.switch(530, minutes=47*60, perks=[st.RITUAL])
+        self.check()
+        self.send.assert_not_called()
+
+    def test_mayor_only_across_multiple_elections(self):
+        self.check()  # The minister has the Ritual perk.
+        self.switch(531, "Marina")
+        self.election["mayor"]["minister"] = {"name":"Diana","perk":{"name":st.RITUAL}}
+        self.check()
+        self.switch(532, "Jerry", perks=["Perkpocalypse"])
+        self.check()
+        self.switch(533, "Cole")
+        self.election["current"] = {"year":534,"candidates":[
+            {"name":"Diana","votes":110000,"perks":[{"name":st.RITUAL}]},
+            {"name":"Cole","votes":20000},{"name":"Marina","votes":4000}]}
+        self.check()
+        self.send.assert_not_called()
+        self.switch(534)
+        self.check(True)
+        self.send.assert_not_called()
+        self.check()
+        self.assertIn("未携带神话节特权", self.send.call_args.args[2])
+        self.assertIn("534", self.send.call_args.args[1])
+        for minute in [2,5,10,20,25,60,60*100]:
+            self.switch(534, minutes=minute)
             self.check()
-        self.assertFalse((self.data / "state.json").exists())
-        self.send.side_effect = None
+        self.send.assert_called_once()
+        self.switch(535, perks=[st.RITUAL])
         self.check()
-        self.check()
+        self.assertIn("神话节特权已开启", self.send.call_args.args[2])
+        self.assertIn("535", self.send.call_args.args[1])
         self.assertEqual(self.send.call_count, 2)
-        self.assertEqual(len((self.data/"alerts.jsonl").read_text().splitlines()), 1)
         for f in self.data.iterdir():
             self.assertNotIn("SCTmock", f.read_text())
 
-    def test_ignore_stale_data(self):
-        self.book["lastUpdated"] -= 7200*1000
+    def test_ambiguous_outbound_failure_never_retries(self):
+        self.check()
+        self.switch(531)
+        self.send.side_effect = RuntimeError("连接超时")
+        with self.assertRaises(RuntimeError):
+            self.check()
+        self.send.side_effect = None
+        self.switch(531, minutes=5)
+        self.check()
+        self.send.assert_called_once()
+        state = monitor.load_json(self.data/"state.json")
+        self.assertIn("未确认受理", state["last_push"])
+
+    def test_timer_probes_cover_all_six_possible_hours(self):
+        timer = (Path(__file__).parent/"systemd"/"diana-shuriken.timer").read_text()
+        self.assertIn("03,07,11,15,19,23:17,20,35,40:00 UTC",timer)
+        for year in range(530, 542):
+            when = st.start(year)
+            self.assertIn(when%86400//3600, (3,7,11,15,19,23))
+            self.assertEqual(when%3600, 15*60)
+            self.assertEqual(st.start(year+1)-when,124*st.H)
+            for offset in (2,5,10,20,25):
+                self.assertTrue(monitor.in_window(when+offset*60))
+            self.assertFalse(monitor.in_window(when+30*60))
+            self.assertFalse(monitor.in_window(when-1))
+
+    def test_stale_result_can_be_rechecked_but_never_sent_late(self):
+        self.check()
+        self.switch(531)
+        self.election["lastUpdated"] = (st.start(531)-1)*1000
         with self.assertRaises(ValueError):
             self.check()
         self.send.assert_not_called()
-
-    def test_cooldown_after_http_429(self):
-        self.send.side_effect = monitor.notify.RateLimited("429")
-        with patch("monitor.time.time", return_value=self.now):
-            with self.assertRaises(monitor.notify.RateLimited):
-                self.check()
-        self.send.side_effect = None
-        self.assertIn("暂停", self.check())
-        self.assertEqual(self.send.call_count, 1)
-        self.now += 25*st.H
-        self.election["lastUpdated"] = self.book["lastUpdated"] = self.now*1000
+        self.switch(531, minutes=10)
         self.check()
-        self.assertEqual(self.send.call_count, 2)
+        self.send.assert_called_once()
+        self.switch(532, minutes=30)
+        self.check()
+        self.switch(533, minutes=720)
+        self.check()
+        self.send.assert_called_once()
+
+    def test_log_only_and_enabling_during_term(self):
+        self.cfg["notify"] = {"kind":"log"}
+        self.check()
+        self.switch(531)
+        self.check()
+        self.cfg["notify"] = {"kind":"serverchan","sendkey":"SCTmock"}
+        self.switch(531, minutes=10)
+        self.check()
+        self.send.assert_not_called()
+
+    def test_market_failure_cannot_block_or_repeat_election_result(self):
+        self.check()
+        self.switch(531)
+        self.book["lastUpdated"] -= 7200*1000
+        with self.assertRaises(ValueError):
+            self.check()
+        self.assertIn("行情暂不可用", self.send.call_args.args[2])
+        self.switch(531, minutes=5)
+        self.check()
+        self.send.assert_called_once()
+
+    def test_market_signals_are_local_only(self):
+        self.switch(530, minutes=60, perks=[st.RITUAL])
+        self.assertIn("挂卖", self.check())
+        self.switch(530, minutes=100*60, perks=[st.RITUAL])
+        self.assertIn("尾段复核", self.check())
+        self.switch(531, "Marina", minutes=15*60)
+        self.book["products"][st.PRODUCT]["buy_summary"][0]["pricePerUnit"] = 68000
+        self.book["products"][st.PRODUCT]["sell_summary"][0]["pricePerUnit"] = 64000
+        self.assertIn("接回", self.check())
+        self.send.assert_not_called()
 
     def test_setup_hidden_input_and_atomic_permissions(self):
         path = self.data / "config.json"
@@ -86,7 +172,7 @@ class MonitorTests(unittest.TestCase):
         self.assertNotIn("SCTmockSetup", out.getvalue())
         self.assertEqual(path.stat().st_mode & 0o777, 0o640)
         self.assertEqual(monitor.load_json(path)["notify"]["sendkey"],"SCTmockSetup")
-        self.send.assert_called_once()
+        self.send.assert_not_called()
 
     def test_validate_config(self):
         for bad in ({"rotation_pct":130},{"tax_pct":-1},{"sales":{"530":{"quantity":0}}},

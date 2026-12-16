@@ -7,7 +7,7 @@ import ssl
 
 
 class RateLimited(RuntimeError):
-    """Pause automated sends until the service's 24-hour cooldown elapses."""
+    """ServerChan has refused this request due to rate limiting."""
 
 
 def _target(key):
